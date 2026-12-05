@@ -610,7 +610,7 @@ export default function App() {
       formData.append('region_height', String(region.height_normalized));
       formData.append('row_boundaries_normalized', JSON.stringify(normalizedRows));
       formData.append('column_boundaries_normalized', JSON.stringify(normalizedColumns));
-      formData.append('dpi', '400');
+      formData.append('dpi', '250');
 
       const response = await fetch(`${OCR_API}/api/table/ocr-cells-from-pdf`, { method: 'POST', body: formData });
       const payload = await response.json();
