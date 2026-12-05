@@ -4,6 +4,9 @@ import json
 import re
 from io import BytesIO
 from statistics import mean
+from threading import BoundedSemaphore
+
+from starlette.concurrency import run_in_threadpool
 
 import cv2
 import fitz
@@ -20,6 +23,13 @@ TESSERACT_CMD = os.getenv(
 pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
 
 app = FastAPI(title="Archaeology Archive OCR API")
+
+# 무료 인스턴스의 메모리 고갈을 막기 위해 무거운 OCR 작업은 한 번에 하나씩 처리합니다.
+_OCR_SEMAPHORE = BoundedSemaphore(1)
+
+def run_limited_ocr(func, *args, **kwargs):
+    with _OCR_SEMAPHORE:
+        return func(*args, **kwargs)
 
 # 배포 환경에서는 ALLOWED_ORIGINS 환경변수에 프론트엔드 주소를 쉼표로 입력합니다.
 # 예: https://your-archive.vercel.app,http://localhost:5173
@@ -49,7 +59,7 @@ PAGE_TYPE_TO_PSM = {
 
 
 def render_pdf_page(pdf_bytes: bytes, page_number: int) -> Image.Image:
-    """PDF의 지정 페이지를 300 DPI 이미지로 변환합니다."""
+    """PDF의 지정 페이지를 메모리 부담을 줄인 240 DPI 이미지로 변환합니다."""
     try:
         document = fitz.open(stream=pdf_bytes, filetype="pdf")
     except Exception as exc:
@@ -63,7 +73,7 @@ def render_pdf_page(pdf_bytes: bytes, page_number: int) -> Image.Image:
             )
         page = document.load_page(page_number - 1)
         pixmap = page.get_pixmap(
-            matrix=fitz.Matrix(300 / 72, 300 / 72),
+            matrix=fitz.Matrix(240 / 72, 240 / 72),
             alpha=False,
         )
         return Image.frombytes("RGB", [pixmap.width, pixmap.height], pixmap.samples)
@@ -232,7 +242,7 @@ def preprocess_image(image: Image.Image) -> Image.Image:
     image = ImageEnhance.Contrast(image).enhance(1.5)
     image = image.filter(ImageFilter.UnsharpMask(radius=1, percent=150, threshold=3))
     return image.resize(
-        (int(image.width * 1.5), int(image.height * 1.5)),
+        (int(image.width * 1.2), int(image.height * 1.2)),
         Image.Resampling.LANCZOS,
     )
 
@@ -609,9 +619,9 @@ def ocr_table_cells(image: Image.Image, row_boundaries: list[int], column_bounda
 
             # OCR에 사용되는 동일 셀 경계에서 미리보기 이미지를 만듭니다.
             preview = crop.copy()
-            preview.thumbnail((520, 360), Image.Resampling.LANCZOS)
+            preview.thumbnail((320, 220), Image.Resampling.LANCZOS)
             preview_buffer = BytesIO()
-            preview.save(preview_buffer, format="JPEG", quality=78, optimize=True)
+            preview.save(preview_buffer, format="JPEG", quality=65, optimize=True)
             image_preview = "data:image/jpeg;base64," + base64.b64encode(preview_buffer.getvalue()).decode("ascii")
 
             # 작은 셀의 글자를 확대하되 지나치게 큰 이미지는 제한합니다.
@@ -748,6 +758,58 @@ async def ocr_table_cells_endpoint(
         raise HTTPException(status_code=400, detail=f"셀 단위 OCR 오류: {exc}")
 
 
+def _process_pdf_table_cells(
+    pdf_bytes: bytes, page_number: int, region_x: float, region_y: float,
+    region_width: float, region_height: float, row_norm: list[float],
+    col_norm: list[float], dpi: int
+) -> dict:
+    """선택한 PDF 표 영역만 렌더링하고 셀 OCR을 수행합니다."""
+    try:
+        document = fitz.open(stream=pdf_bytes, filetype="pdf")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"PDF 파일을 열 수 없습니다: {exc}")
+    try:
+        if page_number > document.page_count:
+            raise HTTPException(status_code=400, detail=f"페이지 번호는 1부터 {document.page_count} 사이여야 합니다.")
+        page = document.load_page(page_number - 1)
+        page_rect = page.rect
+        clip_rect = fitz.Rect(
+            page_rect.x0 + region_x * page_rect.width,
+            page_rect.y0 + region_y * page_rect.height,
+            page_rect.x0 + (region_x + region_width) * page_rect.width,
+            page_rect.y0 + (region_y + region_height) * page_rect.height,
+        )
+        pixmap = page.get_pixmap(
+            matrix=fitz.Matrix(dpi / 72, dpi / 72), clip=clip_rect, alpha=False
+        )
+        table_image = Image.frombytes("RGB", [pixmap.width, pixmap.height], pixmap.samples)
+        source_page_width = int(round(page_rect.width * dpi / 72))
+        source_page_height = int(round(page_rect.height * dpi / 72))
+    finally:
+        document.close()
+
+    row_pixels = [int(round(value * table_image.height)) for value in row_norm]
+    col_pixels = [int(round(value * table_image.width)) for value in col_norm]
+    row_pixels = sorted(set(max(0, min(table_image.height - 1, value)) for value in row_pixels))
+    col_pixels = sorted(set(max(0, min(table_image.width - 1, value)) for value in col_pixels))
+    result = ocr_table_cells(table_image, row_pixels, col_pixels)
+    result.update({
+        "page_number": page_number,
+        "source_dpi": dpi,
+        "source_page_width": source_page_width,
+        "source_page_height": source_page_height,
+        "table_image_width": table_image.width,
+        "table_image_height": table_image.height,
+        "source_method": "original_pdf_high_resolution_render",
+    })
+    result["note"] = (
+        "원본 PDF에서 확정한 표 영역만 잘라 렌더링한 뒤 각 셀을 독립적으로 OCR한 결과입니다. "
+        "전체 페이지 고해상도 렌더링을 피하도록 메모리 사용량을 줄였습니다. "
+        "병합 셀은 의미적으로 자동 병합하지 않았으며, 인식 결과는 원문과 대조해 검수해야 합니다."
+    )
+    return result
+
+
 @app.post("/api/table/ocr-cells-from-pdf")
 async def ocr_table_cells_from_pdf_endpoint(
     file: UploadFile = File(...),
@@ -765,8 +827,8 @@ async def ocr_table_cells_from_pdf_endpoint(
         raise HTTPException(status_code=400, detail="PDF 원본 파일만 업로드할 수 있습니다.")
     if page_number < 1:
         raise HTTPException(status_code=400, detail="페이지 번호는 1 이상이어야 합니다.")
-    if dpi < 150 or dpi > 400:
-        raise HTTPException(status_code=400, detail="DPI는 150부터 400 사이로 설정해 주세요.")
+    if dpi < 150 or dpi > 300:
+        raise HTTPException(status_code=400, detail="DPI는 150부터 300 사이로 설정해 주세요.")
     if not (0 <= region_x < 1 and 0 <= region_y < 1 and 0 < region_width <= 1 and 0 < region_height <= 1
             and region_x + region_width <= 1.001 and region_y + region_height <= 1.001):
         raise HTTPException(status_code=400, detail="표 영역의 정규화 좌표가 올바르지 않습니다.")
@@ -790,55 +852,21 @@ async def ocr_table_cells_from_pdf_endpoint(
         pdf_bytes = await file.read()
         if not pdf_bytes:
             raise ValueError("업로드된 PDF 파일이 비어 있습니다.")
-        try:
-            document = fitz.open(stream=pdf_bytes, filetype="pdf")
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"PDF 파일을 열 수 없습니다: {exc}")
-        try:
-            if page_number > document.page_count:
-                raise HTTPException(status_code=400, detail=f"페이지 번호는 1부터 {document.page_count} 사이여야 합니다.")
-            page = document.load_page(page_number - 1)
-            # 전체 페이지를 먼저 렌더링하지 않고, 사용자가 확정한 표 영역만 PDF 좌표로 잘라 렌더링합니다.
-            # 400 DPI 전체 페이지 이미지를 메모리에 올리는 기존 방식보다 메모리 사용량을 크게 줄입니다.
-            page_rect = page.rect
-            clip_rect = fitz.Rect(
-                page_rect.x0 + region_x * page_rect.width,
-                page_rect.y0 + region_y * page_rect.height,
-                page_rect.x0 + (region_x + region_width) * page_rect.width,
-                page_rect.y0 + (region_y + region_height) * page_rect.height,
-            )
-            pixmap = page.get_pixmap(
-                matrix=fitz.Matrix(dpi / 72, dpi / 72),
-                clip=clip_rect,
-                alpha=False,
-            )
-            table_image = Image.frombytes("RGB", [pixmap.width, pixmap.height], pixmap.samples)
-            source_page_width = int(round(page_rect.width * dpi / 72))
-            source_page_height = int(round(page_rect.height * dpi / 72))
-        finally:
-            document.close()
 
-        row_pixels = [int(round(value * table_image.height)) for value in row_norm]
-        col_pixels = [int(round(value * table_image.width)) for value in col_norm]
-        # 정규화 좌표 반올림으로 중복 경계가 생기지 않도록 정렬·중복 제거합니다.
-        row_pixels = sorted(set(max(0, min(table_image.height - 1, value)) for value in row_pixels))
-        col_pixels = sorted(set(max(0, min(table_image.width - 1, value)) for value in col_pixels))
-        result = ocr_table_cells(table_image, row_pixels, col_pixels)
-        result.update({
-            "page_number": page_number,
-            "source_dpi": dpi,
-            "source_page_width": source_page_width,
-            "source_page_height": source_page_height,
-            "table_image_width": table_image.width,
-            "table_image_height": table_image.height,
-            "source_method": "original_pdf_high_resolution_render",
-        })
-        result["note"] = "원본 PDF에서 확정한 표 영역만 잘라 렌더링한 뒤 각 셀을 독립적으로 OCR한 결과입니다. 전체 페이지 고해상도 렌더링을 피하도록 메모리 사용량을 줄였습니다. 병합 셀은 의미적으로 자동 병합하지 않았으며, 인식 결과는 원문과 대조해 검수해야 합니다."
-        return result
+        return await run_in_threadpool(
+            run_limited_ocr,
+            _process_pdf_table_cells,
+            pdf_bytes, page_number, region_x, region_y, region_width, region_height,
+            row_norm, col_norm, dpi,
+        )
     except HTTPException:
         raise
     except (ValueError, TypeError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=400, detail=f"셀 경계 또는 PDF 정보가 올바르지 않습니다: {exc}")
+    except pytesseract.TesseractNotFoundError:
+        raise HTTPException(status_code=500, detail="Tesseract 실행 파일을 찾을 수 없습니다.")
+    except pytesseract.TesseractError as exc:
+        raise HTTPException(status_code=500, detail=f"셀 OCR 처리 오류: {exc}")
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"고해상도 PDF 셀 OCR 오류: {exc}")
 
@@ -866,8 +894,8 @@ async def ocr_region(
         image = ImageOps.autocontrast(image)
         image = ImageEnhance.Contrast(image).enhance(1.35)
         image = image.filter(ImageFilter.UnsharpMask(radius=1, percent=130, threshold=3))
-        if image.width < 1800:
-            scale = min(3.0, 1800 / max(1, image.width))
+        if image.width < 1400:
+            scale = min(2.2, 1400 / max(1, image.width))
             image = image.resize(
                 (int(image.width * scale), int(image.height * scale)),
                 Image.Resampling.LANCZOS,
@@ -932,6 +960,27 @@ async def ocr_region(
     }
 
 
+def _process_page_ocr(pdf_bytes: bytes, page_number: int, page_type: str, psm: int) -> dict:
+    """PDF 렌더링과 OCR을 작업 스레드에서 수행합니다."""
+    image = preprocess_image(render_pdf_page(pdf_bytes, page_number))
+    text = pytesseract.image_to_string(
+        image, lang="kor+eng", config=f"--oem 1 --psm {psm}", timeout=150
+    ).strip()
+    confidence = calculate_mean_confidence(image, psm)
+    return {
+        "page_number": page_number,
+        "page_type": page_type,
+        "text": text,
+        "character_count": len(text),
+        "mean_confidence": confidence,
+        "engine": "Tesseract",
+        "languages": "kor+eng",
+        "dpi": 240,
+        "preprocessing": "grayscale, autocontrast, contrast 1.5, unsharp mask, resize 1.2x",
+        "psm": psm,
+    }
+
+
 @app.post("/api/ocr/page")
 async def ocr_page(
     file: UploadFile = File(...),
@@ -944,15 +993,13 @@ async def ocr_page(
 
     psm = get_psm_for_page_type(page_type)
     pdf_bytes = await file.read()
-    image = preprocess_image(render_pdf_page(pdf_bytes, page_number))
+    if not pdf_bytes:
+        raise HTTPException(status_code=400, detail="업로드된 PDF 파일이 비어 있습니다.")
 
     try:
-        text = pytesseract.image_to_string(
-            image,
-            lang="kor+eng",
-            config=f"--oem 1 --psm {psm}",
-        ).strip()
-        confidence = calculate_mean_confidence(image, psm)
+        return await run_in_threadpool(
+            run_limited_ocr, _process_page_ocr, pdf_bytes, page_number, page_type, psm
+        )
     except pytesseract.TesseractNotFoundError:
         raise HTTPException(
             status_code=500,
@@ -960,19 +1007,10 @@ async def ocr_page(
         )
     except pytesseract.TesseractError as exc:
         raise HTTPException(status_code=500, detail=f"OCR 처리 오류: {exc}")
-
-    return {
-        "page_number": page_number,
-        "page_type": page_type,
-        "text": text,
-        "character_count": len(text),
-        "mean_confidence": confidence,
-        "engine": "Tesseract",
-        "languages": "kor+eng",
-        "dpi": 300,
-        "preprocessing": "grayscale, autocontrast, contrast 1.5, unsharp mask, resize 1.5x",
-        "psm": psm,
-    }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"페이지 OCR 처리 오류: {exc}")
 
 
 @app.post("/api/ocr/compare")
