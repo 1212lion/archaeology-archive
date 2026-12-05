@@ -1,0 +1,6 @@
+:root { font-family: Inter, Pretendard, "Noto Sans KR", system-ui, sans-serif; color: #20251f; background: #f6f7f4; font-synthesis: none; text-rendering: optimizeLegibility; }
+* { box-sizing: border-box; }
+html, body, #root { min-height: 100%; margin: 0; }
+body { min-width: 320px; }
+button, input, select, textarea { font: inherit; }
+button { cursor: pointer; }

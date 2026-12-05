@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: archaeology-archive-ocr
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    healthCheckPath: /health
+    envVars:
+      - key: ALLOWED_ORIGINS
+        sync: false
