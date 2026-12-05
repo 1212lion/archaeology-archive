@@ -758,15 +758,15 @@ async def ocr_table_cells_from_pdf_endpoint(
     region_height: float = Form(...),
     row_boundaries_normalized: str = Form(...),
     column_boundaries_normalized: str = Form(...),
-    dpi: int = Form(400),
+    dpi: int = Form(250),
 ):
-    """원본 PDF를 고해상도로 렌더링한 뒤 확정 표 영역을 잘라 셀별 OCR합니다."""
+    """원본 PDF에서 확정 표 영역만 잘라 렌더링한 뒤 셀별 OCR합니다."""
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="PDF 원본 파일만 업로드할 수 있습니다.")
     if page_number < 1:
         raise HTTPException(status_code=400, detail="페이지 번호는 1 이상이어야 합니다.")
-    if dpi < 200 or dpi > 600:
-        raise HTTPException(status_code=400, detail="DPI는 200부터 600 사이로 설정해 주세요.")
+    if dpi < 150 or dpi > 400:
+        raise HTTPException(status_code=400, detail="DPI는 150부터 400 사이로 설정해 주세요.")
     if not (0 <= region_x < 1 and 0 <= region_y < 1 and 0 < region_width <= 1 and 0 < region_height <= 1
             and region_x + region_width <= 1.001 and region_y + region_height <= 1.001):
         raise HTTPException(status_code=400, detail="표 영역의 정규화 좌표가 올바르지 않습니다.")
@@ -798,17 +798,25 @@ async def ocr_table_cells_from_pdf_endpoint(
             if page_number > document.page_count:
                 raise HTTPException(status_code=400, detail=f"페이지 번호는 1부터 {document.page_count} 사이여야 합니다.")
             page = document.load_page(page_number - 1)
-            pixmap = page.get_pixmap(matrix=fitz.Matrix(dpi / 72, dpi / 72), alpha=False)
-            page_image = Image.frombytes("RGB", [pixmap.width, pixmap.height], pixmap.samples)
+            # 전체 페이지를 먼저 렌더링하지 않고, 사용자가 확정한 표 영역만 PDF 좌표로 잘라 렌더링합니다.
+            # 400 DPI 전체 페이지 이미지를 메모리에 올리는 기존 방식보다 메모리 사용량을 크게 줄입니다.
+            page_rect = page.rect
+            clip_rect = fitz.Rect(
+                page_rect.x0 + region_x * page_rect.width,
+                page_rect.y0 + region_y * page_rect.height,
+                page_rect.x0 + (region_x + region_width) * page_rect.width,
+                page_rect.y0 + (region_y + region_height) * page_rect.height,
+            )
+            pixmap = page.get_pixmap(
+                matrix=fitz.Matrix(dpi / 72, dpi / 72),
+                clip=clip_rect,
+                alpha=False,
+            )
+            table_image = Image.frombytes("RGB", [pixmap.width, pixmap.height], pixmap.samples)
+            source_page_width = int(round(page_rect.width * dpi / 72))
+            source_page_height = int(round(page_rect.height * dpi / 72))
         finally:
             document.close()
-
-        page_w, page_h = page_image.size
-        left = max(0, min(page_w - 1, int(round(region_x * page_w))))
-        top = max(0, min(page_h - 1, int(round(region_y * page_h))))
-        right = max(left + 1, min(page_w, int(round((region_x + region_width) * page_w))))
-        bottom = max(top + 1, min(page_h, int(round((region_y + region_height) * page_h))))
-        table_image = page_image.crop((left, top, right, bottom))
 
         row_pixels = [int(round(value * table_image.height)) for value in row_norm]
         col_pixels = [int(round(value * table_image.width)) for value in col_norm]
@@ -819,13 +827,13 @@ async def ocr_table_cells_from_pdf_endpoint(
         result.update({
             "page_number": page_number,
             "source_dpi": dpi,
-            "source_page_width": page_w,
-            "source_page_height": page_h,
+            "source_page_width": source_page_width,
+            "source_page_height": source_page_height,
             "table_image_width": table_image.width,
             "table_image_height": table_image.height,
             "source_method": "original_pdf_high_resolution_render",
         })
-        result["note"] = "각 셀을 원본 PDF 고해상도 렌더링 이미지에서 독립적으로 OCR한 결과입니다. 병합 셀은 의미적으로 자동 병합하지 않았으며, 인식 결과는 원본과 대조해 검수해야 합니다."
+        result["note"] = "원본 PDF에서 확정한 표 영역만 잘라 렌더링한 뒤 각 셀을 독립적으로 OCR한 결과입니다. 전체 페이지 고해상도 렌더링을 피하도록 메모리 사용량을 줄였습니다. 병합 셀은 의미적으로 자동 병합하지 않았으며, 인식 결과는 원문과 대조해 검수해야 합니다."
         return result
     except HTTPException:
         raise
